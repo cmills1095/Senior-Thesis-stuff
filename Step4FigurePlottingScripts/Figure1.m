@@ -1,27 +1,39 @@
 clear;
 close all;
+addpath Step1DataGenerationScripts
 addpath Step3AnalysisScripts
 addpath Step2InversionScripts
 addpath Step4FigurePlottingScripts
 
-file_prefix = '~/Box/Davis/Students/Chris Mills/MCMC Box Shared Folder/Ensembles/Ensembles_09132021/';
-filenames = {
-    %'3LayerA_0_02-Jul-2021.mat';
-    %     '3LayerA_0.05.mat';
-    '3LayerA_0.02.mat';
-    '3LayerA_0.05.mat';
-    '3LayerA_0.1.mat';
-    %     '3LayerA_0.2_02-Jul-2021.mat'
-    };
-titles = {'0.02','0.05','0.1'};
-% titles={'0.05'};
-numEnsembles = length(filenames);
+% file_prefix = '~/Box/Davis/Students/Chris Mills/MCMC Box Shared Folder/Ensembles/Ensembles_09132021/';
+file_prefix = './'
+% file_prefix = '../Ensembles_02082023/'
+% file_prefix = '../Ensembles_09132021/';
 
-t = tiledlayout(6,numEnsembles);
+filenames = {
+    % '3LayerA__hierarchical-1_rhoPrior-1_0.02.mat',
+    % '3LayerA__hierarchical-1_rhoPrior-1_0.05.mat',
+    %'3LayerA__hierarchical-1_rhoPrior-1_0.1.mat'
+    '3LayerA__hierarchical-1_rhoPrior-1_0_PRIOR.mat'    
+    };
+% filenames = {
+%     '3LayerA_0.02.mat',
+%     '3LayerA_0.05.mat',
+%     '3LayerA_0.1.mat'
+% }
+
+% titles = {'0.02','0.05','0.1'};
+titles={'0.0','0.0','0.0'};
+% titles={'0.05'};
+numEnsembles = 3%length(filenames);
+
+t = tiledlayout(6,3);
 t.TileSpacing = 'compact';
 t.Padding = 'compact';
 figure1 = gcf();
-figure1.Position(3:4) = [600 720];
+% figure1.Position(3:4) = [600 720];
+figure1.Position(3:4) = [275 720]*get(groot,'ScreenPixelsPerInch')/72;
+
 set(gcf,'color','white');
 % load([file_prefix 'Ensemble_' filenames{1}],'results')
 
@@ -38,9 +50,16 @@ line_styles = {'-','--','--','--','-','-'};
 ind = [1,3,4,7,2,4];
 
 h=[];
-for i = 1:numEnsembles
-    load([file_prefix 'Analysis' filenames{i}]);
-    load([file_prefix 'Ensemble_' filenames{i}],'results','data','forwardModel');
+for i = 1:1%numEnsembles    
+    load([file_prefix 'Analysis_' filenames{i}]);
+    load([file_prefix 'Ensemble_' filenames{i}],'results','data','forwardModel','options','pBounds');
+    if ~isfield(options,'piecewiseLinear')
+        options.piecewiseLinear = false;
+    end
+    if options.piecewiseLinear
+        forwardModel = @(a,b,c) piecewiseLinearWrapper(a,b,c,forwardModel,pBounds)
+    end
+
     for j=1:length(allModels) % re-assign colors based on indexing into color order above
         allModels{j}.color = C(ind(j),:);
         allModels{j}.lineStyle = line_styles{j};
@@ -52,6 +71,7 @@ for i = 1:numEnsembles
     histogram(ewre2n,250,'FaceColor',0.65*[1 1 1],'EdgeColor','none');
     text(0.90,0.90,char(64+5*(i-1)+2),'units','normalized','FontSize',14);
     set(gca,'YTick',[]);
+    set(gca,'XLim',[0.0 0.2])
     hold on;
     plot(allModels{1}.wre2n*[1 1],get(gca,'YLim'),'Color',exact_color); % add line for wre2n
     xlabel('Weighted Relative Error');
@@ -65,7 +85,7 @@ for i = 1:numEnsembles
     xvals = logspace(log10(data.x(1)),log10(data.x(end)),nxplot);
     lamplot = makeLambda(xvals,11);
     Gplot = zeros(nxplot,ntot);
-
+    % DO NOT MAKE THIS PARFOR - IT WILL CRASH COMPUTER
     for j=1:size(results.ensembleG,2)
         if ~mod(j,10000)
             disp([num2str(j/ntot*100) ' percent done'])
@@ -115,23 +135,26 @@ for i = 1:numEnsembles
     %% histogram of noise hyperparameter
     %
     nexttile(i+3*numEnsembles);
-    histogram(results.ensembleVars,'FaceColor',0.65*[1 1 1],'EdgeColor','none');
+    histogram(results.ensembleVars,logspace(-8,8,240),'FaceColor',0.65*[1 1 1],'EdgeColor','none');
     hold on
     plot(str2num(titles{i})^2*[1 1],get(gca,'YLim'),'Color',observations_color,'LineWidth',1)
     text(0.90,0.90,char(64+5*(i-1)+4),'units','normalized','FontSize',14);
     set(gca,'YTick',[]);
+    % set(gca,'XLim',[0.0 0.2]);
+    % set(gca,'XLim',[1e-4 2e-1],'XScale','log','XTick',[1e-4 1e-3 1e-2 1e-1]);
+    set(gca,'XScale','log')
     xlabel('Noise Hyperparameter')
     
     %% model space pdf
     nexttile(i+4*numEnsembles,[2 1])
     allModels{1}.color = 'r';
     allModels{1}.lineWidth = 0.5;
-    modelSpacePanel(binCenters,numElements,{allModels{1}},5*i,line_widths);
-    set(gca,'ColorScale','linear');
+    modelSpacePanel(binCenters,numElements,{allModels{1}},5*i,line_widths,options.piecewiseLinear,pBounds);
+    set(gca,'ColorScale','log');
+    set(gca,'XLim',[1e-1 1e5]);
     %     colormap(crameri('lajolla'));
     colormap(flipud(gray));
-    
-    
+        
     % diagnostic plot for misfit
     figure();
     n3mask = results.ensembleNumLayers==3;
@@ -144,13 +167,14 @@ for i = 1:numEnsembles
     
     set(gca,'XScale','log')
     title(titles{i});
-    
+    c=colorbar();
+c.Label.String = 'Probability (normalized)';
     
 end
 % nexttile(1); xticks([.01 .02 .03 .04]);
 % nexttile(2); xticks([.05 .1 .2]);
 % nexttile(3); xticks(0.1:0.1:0.4);
-
+figure(figure1);
 nexttile(1)
 ylabel('A.R. (\Omega-m)');
 nexttile(numEnsembles+1);
@@ -162,8 +186,9 @@ ylabel('Frequency');
 nexttile(4*numEnsembles+1);
 ylabel('Depth (m)');
 nexttile(numEnsembles*5)
-c=colorbar();
-c.Label.String = 'Probability (normalized)';
+% uncomment for main text:
+% c=colorbar();
+% c.Label.String = 'Probability (normalized)';
 
 
 %% Save the figure
@@ -172,5 +197,6 @@ disp('Saving...');
 set(figure1,'Visible','off');
 set(figure1,'Renderer','painters');
 exportgraphics(t,'Figure1.eps');
+exportgraphics(t,'Figure1.pdf');
 set(figure1,'Renderer','opengl');
 set(figure1,'Visible','on');

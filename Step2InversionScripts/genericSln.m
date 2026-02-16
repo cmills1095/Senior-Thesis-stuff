@@ -26,6 +26,7 @@ function. Get and set functions are at the end of the methods section.
         misfit;     % norm of residual ohm-meters
         mahalDist;  % Mahalanobis distance \Phi(G)
         likeProb;   % likelihood
+        prior;      % prior probability for the model
     end
     
     properties(SetAccess = immutable) %Should not be changed once defined
@@ -35,6 +36,7 @@ function. Get and set functions are at the end of the methods section.
         lDepthMax;   % Maximum log-depth for a layer interface
         lRhoMin;     % Minimum log-resistivity
         lRhoMax;     % Maximum log-resistivity
+        rhoPrior;    % integer selecting prior on resitivity
         lHMin;       % Minimum log-thickness
         lVarMin;     % in LOG
         lVarMax;     % in LOG
@@ -44,6 +46,8 @@ function. Get and set functions are at the end of the methods section.
         lRhoChange;  % standard deviation for rho changes in log space
         lVarChange;  % log, standard deviation for var changes
         badRunsThreshold; % how many bad runs you can have before it errors
+        %% The type of prior used.
+        priorChoice;
     end
     
     %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
@@ -67,6 +71,7 @@ function. Get and set functions are at the end of the methods section.
             obj.lDepthMax = log10(pBounds.depthMax);
             obj.lRhoMin = log10(pBounds.rhoMin);
             obj.lRhoMax = log10(pBounds.rhoMax);
+            obj.rhoPrior = pBounds.rhoPrior;
             obj.lRhos = [0.5*(obj.lRhoMin+obj.lRhoMax);... %average of bounds
                 nan*zeros(pBounds.maxLayers-1,1)];
             obj.lVarMin = log10(pBounds.varMin);
@@ -78,8 +83,10 @@ function. Get and set functions are at the end of the methods section.
             obj.mahalDist = 0;
             obj.likeProb = 0;
             obj.misfit = 0;
+            obj.prior = 0; % log(p(proposed)/p(accepted)) = log(0) = 1
             obj.Cdi = Cdi;
             obj.badRunsThreshold = ceil(log10(pBounds.numSteps)*20);
+            obj.priorChoice = pBounds.priorChoice;
             %arbitrary
         end
         
@@ -90,6 +97,7 @@ function. Get and set functions are at the end of the methods section.
             output.var = obj.var;
             output.misfit = obj.misfit;
             output.residual = obj.residual;
+            output.prior = obj.prior;
         end
         
         %This is meant to recieve properties from another genericSln object
@@ -101,6 +109,7 @@ function. Get and set functions are at the end of the methods section.
             obj.var = input.var;
             obj.misfit = input.misfit;
             obj.calculatePosterior();
+            obj.prior = input.prior;
             if nnz(~isnan(obj.lDepths)) ~= nnz(~isnan(obj.lRhos))
                 fprintf('Error: accepted solution # of layers dont match');
             end
@@ -108,6 +117,59 @@ function. Get and set functions are at the end of the methods section.
         
         %%%%%%%%%%%%%% Bound Checks %%%%%%%%%%%%%%%%%%%%
         
+        % Compute available depth intervals
+        function [validDepths,availDepth] = getValidDepths(obj)
+            % This function computes the available depth ranges.
+            % validDepths is a 2xN vector that contains the starting and
+            % ending depth values of each available range.
+            % availDepth is the total log10-depth range in which a layer
+            % interface may be placed.
+            %
+            % if there are k layers, there are k-1 control points in the
+            % valid depth range and therefore up to (k-1)+1 valid ranges
+            % for placement
+            if obj.numLayers == 1
+                validDepths = {[obj.lDepthMin obj.lDepthMax]};
+                availDepth = obj.lDepthMax-obj.lDepthMin;
+            else                
+                validDepths = zeros(2,obj.numLayers);
+                ind=1;
+                if obj.lDepths(2)-obj.lHMin < obj.lDepthMin
+                    % range overlaps with start of interval  
+                    
+                else
+                    % range does not overlap with start of interval
+                    validDepths(:,ind) = [obj.lDepthMin, obj.lDepths(2)-obj.lHMin]; ind=ind+1;
+                end
+                for i=3:(obj.numLayers-1)
+                    validDepths(:,ind) = [obj.lDepths(i-1)+obj.lHMin, obj.lDepths(i)-obj.lHMin]; ind=ind+1;
+                end
+                % for last layer - consider whether it overlaps with
+                % endpoint of interval.
+                i=obj.numLayers;
+                if obj.lDepths(i)+obj.lHMin > obj.lDepthMax
+                    % no interval below this depth
+                else
+                    validDepths(:,ind) = [obj.lDepths(i)+obj.lHMin, obj.lDepthMax]; ind = ind+1;
+                end
+                validDepths = validDepths(:,1:ind-1);
+                availDepth = sum( validDepths(2,:)-validDepths(1,:) );
+            end          
+        end
+
+        % function perturbWithinValidRange(obj,zstart,dz,validDepths)
+        %     % this function computes a perturbation of depth starting at
+        %     % zstart and ending at dz, skipping over any excluded zones
+        %     % due to the presence of other control points.
+        %     % find starting 'cell' within valid depths
+        %     ind = find(zstart > validDepths(2,:),1,'first');
+        %     distance_remaining = dz;
+        %     while 
+        % 
+        % 
+        % 
+        % end
+
         % Sorts layers of proposed change. Should be called before
         % accepting sln or checking properties
         function sortLayers(obj)
@@ -123,7 +185,7 @@ function. Get and set functions are at the end of the methods section.
             if indx <= length(testLDepths) %if perturbDepth
                 testLDepths(indx) = []; %remove old depth before comparing
             end
-            if (proposedLDepth > obj.lDepthMax-obj.lHMin ||...
+            if (proposedLDepth > obj.lDepthMax ||...
                     proposedLDepth < obj.lDepthMin) || ...
                     (min(abs(proposedLDepth - testLDepths)) < obj.lHMin)
                 %First set of criteria is checking depth bounds, second
@@ -152,15 +214,49 @@ function. Get and set functions are at the end of the methods section.
             end
         end
         
+        % Compute the prior on rho
+        % Case 1 - assumes a flat prior on Rho
+        % Case 2 - assumes a gaussian prior centered on log10(rho) = 3
+        % with sigma = 1 (in log rho units)
+        function calculatePrior(obj)                 
+            % switch obj.rhoPrior
+            % case 1
+            % obj.prior = 0;
+            % case 2              
+            
+            % prior on each layer rho is normal distribution with
+            % sigma=1 centered at log10(rho) = 3                                       
+            % achieved close to the right distribution:
+            if ~obj.checkVarProperties(log10(obj.var))
+                obj.prior = log(0);
+            elseif min(obj.lRhos(1:obj.numLayers)) < obj.lRhoMin || max(obj.lRhos(1:obj.numLayers)) > obj.lRhoMax
+                obj.prior = log(0);
+            elseif min(diff(obj.lDepths(1:obj.numLayers))) < obj.lHMin
+                obj.prior = log(0);
+            else
+                switch obj.priorChoice
+                    case 1                     
+                        obj.prior = -log(obj.numLayers); %prior on k is 1/k
+                    case 2
+                        % flat prior on number of layers. Prior on rho gets
+                        % wrapped up in proposal ratios below.
+                        obj.prior = -log(obj.numLayers);
+                end
+            end
+        end
+
         %%%%%%%%%% RANDOM WALK OPTIONS %%%%%%%%%%%%%%%
         %Note: once an option is chosen, it will attempt to complete that
         %option until it succeeds or it hits the number of attempts threshold
         %(badRunsThreshold). This is by design.
         
         %Alters proposed sln by changing layer depth, assumes >1 layer
-        function perturbDepth(obj)
+        function priorRatio = perturbDepth(obj)
             success = false;
             nbad = 0;
+
+            % [oldValidRanges,oldValidDepth] = obj.getValidDepths();
+
             while ~success
                 nbad=nbad+1;
                 if(nbad>obj.badRunsThreshold)
@@ -169,9 +265,30 @@ function. Get and set functions are at the end of the methods section.
                 indx = randi([2,obj.numLayers]); %Don't touch first layer
                 %Once layer is chosen, change depth and check to make sure
                 %bounds aren't violated
-                dummy = obj.lDepths(indx) + obj.lDepthChange*randn;
-                success = obj.checkDepthProperties(dummy,indx);
+                dummy = obj.lDepths(indx) + obj.lDepthChange*(2*rand()-1);
+                if dummy > obj.lDepthMax || dummy < obj.lDepthMin
+                    priorRatio = log(0.0); % make a proposal but with zero probability of acceptance
+                    break;
+                else
+                    layer_indices = 2:obj.numLayers;
+                    not_perturbed = setdiff(layer_indices,indx); % list of unperturbed layers.
+                    % [validRanges,validDepth] = obj.getValidDepths();
+
+                    % if isempty(not_perturbed)
+                    %     priorRatio = log(1.0);
+                    %     break
+                    if min( abs(obj.lDepths(not_perturbed)-dummy)) <= obj.lHMin % proposed layer is too thin.
+                        priorRatio = log(0.0);
+                        break                    
+                    else
+                        priorRatio = log(1.0);
+                        break
+                    end
+                end
             end
+            % success = obj.checkDepthProperties(dummy,indx);
+
+            %end
             obj.lDepths(indx) = dummy; %Make the change
             if ~issorted(obj.lDepths) %Layers may now be out of order
                 obj.sortLayers();
@@ -179,29 +296,44 @@ function. Get and set functions are at the end of the methods section.
         end
         
         % Delete a layer, NOT the top layer
-        function deleteLayer(obj)
+        function priorRatio = deleteLayer(obj)
             indx = randi([2,obj.numLayers]);
+            rhotmp = obj.lRhos(indx); % log-resistivity of the killed layer
             obj.lDepths(indx:end) = [obj.lDepths(indx+1:end); NaN];%shift cells up
             obj.lRhos(indx:end) = [obj.lRhos(indx+1:end); NaN];
+            % obj.lRhos(indx) = 0.5*(obj.lRhos(indx) + rhotmp); % average per Malinverno 2002 Appendix.
             obj.numLayers = nnz(~isnan(obj.lDepths));
+            if indx == 1
+                obj.lDepths(1) = log(0);
+            end
+            % success = true;
+            if obj.priorChoice == 1
+                priorRatio = log(1.0);
+            else
+                sig_rho = 1.0;
+                rho_bar = 3.0;
+                priorRatio = 0.5*log(2*pi*sig_rho^2) - log(obj.lRhoMax-obj.lRhoMin) + 0.5/sig_rho^2*(rhotmp-rho_bar)^2;
+            end
         end
         
         %
-        function addLayer(obj)
+        function priorRatio = addLayer(obj)
             success = false;
             nbad = 0;
             indx = obj.numLayers+1; %Index of the new layer
             %This does NOT mean newest layer will be lowest. depth is
             %randomly chosen, layers then sorted afterwards
-            while ~success
+            
+            while ~success % keep trying depths until we succeeed in adding a layer
                 nbad=nbad+1;
                 if(nbad>obj.badRunsThreshold)
                     error('nbad exceeded max,addLayer');
                 end
                 %Propose new depth and resistivity within bounds
                 dummyLDepth = obj.lDepthMin +...
-                    rand*(obj.lDepthMax - obj.lDepthMin);
+                    rand*(obj.lDepthMax - obj.lDepthMin);                
                 dummyLRho = obj.lRhoMin + rand*(obj.lRhoMax - obj.lRhoMin);
+
                 if obj.checkDepthProperties(dummyLDepth,indx)
                     success = true;
                 end
@@ -212,39 +344,67 @@ function. Get and set functions are at the end of the methods section.
             if ~issorted(obj.lDepths)
                 obj.sortLayers();
             end
+            if obj.priorChoice == 1
+                priorRatio = log(1.0);
+            else
+                sig_rho = 1.0;
+                rho_bar = 3.0;
+                priorRatio = log(obj.lRhoMax-obj.lRhoMin) - 0.5*log(2*pi*sig_rho^2) - 0.5*(dummyLRho-rho_bar)^2/sig_rho^2;
+            end
+
         end
         
-        %
-        function perturbRho(obj)
-            success = false;
-            nbad = 0;
+        function priorRatio = perturbRho(obj)
+            % success = false;
+            % nbad = 0;
             indx = randi([1,obj.numLayers]); %choose layer
-            while ~success
-                nbad=nbad+1;
-                if(nbad>obj.badRunsThreshold)
-                    error('nbad exceeded max ,perturbRho');
-                end
+            % while ~success
+                % nbad=nbad+1;
+                % if(nbad>obj.badRunsThreshold)
+                    % error('nbad exceeded max ,perturbRho');
+                % end
+                % note - this assigns rho from a normal distribution with
+                % 95% CI between 1-5
+                % dummy = 3 + randn;% sigma = 1, 2*sigma=2...
+                % this assigns rho from a flat prior.
+                oldRho = obj.lRhos(indx);
                 dummy = obj.lRhos(indx) + obj.lRhoChange*randn; %propose new rho
                 success = obj.checkRhoProperties(dummy); %check
-            end
+            % end
             obj.lRhos(indx) = dummy; %actually change it
+            if success
+                if obj.priorChoice == 1
+                    priorRatio = log(1);
+                else
+                    rho_bar = 3.0;
+                    sig_rho = 1.0;
+                    priorRatio = -0.5*(dummy-rho_bar)^2/sig_rho^2 - -0.5*(oldRho-rho_bar)^2/sig_rho^2;
+                end
+            else
+                priorRatio = log(0);
+            end
         end
         
         %
-        function perturbVar(obj)
+        function priorRatio = perturbVar(obj)
             %Var not in log-space so convert before updating
-            success = false;
-            nbad = 0;
-            while ~success
-                nbad = nbad+1;
-                if (nbad>obj.badRunsThreshold)
-                    error('nbad exceeded max, perturbVar')
-                end
+            % success = false;
+            % nbad = 0;
+            % while ~success
+                % nbad = nbad+1;
+                % if (nbad>obj.badRunsThreshold)
+                    % error('nbad exceeded max, perturbVar')
+                % end
                 lvar = log10(obj.var);
                 dummy = lvar+(obj.lVarChange*randn);
                 success = obj.checkVarProperties(dummy);
-            end
+            % end
             obj.var = 10^dummy;
+            if success
+                priorRatio = log(1);
+            else 
+                priorRatio = log(0);
+            end
         end
         
         %%%%%%%%%% GET IT %%%%%%%%%%%%%%%%%%%%
@@ -283,6 +443,11 @@ function. Get and set functions are at the end of the methods section.
             output = obj.Cdi;
         end
         
+        function output = getPrior(obj)
+            obj.calculatePrior();
+
+            output = obj.prior;
+        end
         
         %%%%%%%%%%% SET IT %%%%%%%%%%%%
         %can be used to manually set things from outside the object      
